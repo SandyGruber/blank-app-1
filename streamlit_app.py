@@ -2,6 +2,7 @@ import streamlit as st
 import json
 import urllib.request
 import urllib.error
+from urllib.parse import quote
 from datetime import date
 
 # Page Setup
@@ -53,12 +54,29 @@ p2 = (
     "1. Beantworte AUSSCHLIESSLICH Fragen zur Mathematik.\n"
     "2. ERZEUGE KEINE BILDER, BILD-LINKS ODER ASCII-ZEICHNUNGEN!\n"
     "3. FORMATIERUNG FÜR FORMELN:\n"
-    "   - Nutze NIEMALS eckige Klammern wie \\[ ... \\] oder \\( ... \\) für LaTeX!\n"
+    "   - Nutze NIEMALS eckige Klammern wie [ ... ] oder \\(...\\) für LaTeX!\n"
     "   - Nutze für Formeln im Text IMMER einfache Dollarzeichen: $a^2 + b^2 = c^2$\n"
     "   - Nutze für freistehende Formeln IMMER doppelte Dollarzeichen:\n"
     "     $$\\frac{\\overline{ZA}}{\\overline{ZA'}} = \\frac{\\overline{ZB}}{\\overline{ZB'}}$$\n\n"
 )
-p3 = "4. ABSCHLUSS JEDER ANTWORT (HALTE DICH EXAKT AN DIESE STRUKTUR):\n\n---\n### 🎬 Video-Tipp (YouTube)\nErklärvideos auf YouTube sind sehr lehrreich. Hier geht es zur Seite:\n🔗 [Zu YouTube wechseln](https://www.youtube.com)\n\n👉 **Kopiere diesen Suchtext für die YouTube-Suche:**\n*(Fahre mit der Maus über das graue Feld und klicke oben rechts auf das kleine Klemmbrett-Symbol zum Kopieren!)* 👇\n```text\n[Passendes Thema] einfach erklärt\n```\n💡 *Hinweis:* Beachte bitte, dass der Zugriff auf YouTube auf deinen Schul- oder Elterngeräten möglicherweise eingeschränkt sein kann.\n\n---\n### 📚 Nachschlagen auf Ki-Pedia.ch\nDie Seite Ki-Pedia.ch ist hervorragend zum Forschen und Nachschlagen für Schülerinnen und Schüler!\n🔗 [Zu Ki-Pedia.ch wechseln](https://ki-pedia.ch)\n\n👉 **Kopiere diesen Suchtext für Ki-Pedia.ch:**\n*(Fahre mit der Maus über das graue Feld und klicke oben rechts auf das kleine Klemmbrett-Symbol zum Kopieren!)* 👇\n```text\n[Passendes Thema]\n```\n\n"
+# Hier wurde p3 angepasst, damit die KI direkt 3 YouTube-Links generiert (mit URL-Enocoding Platzhalter)
+p3 = (
+    "4. ABSCHLUSS JEDER ANTWORT (HALTE DICH EXAKT AN DIESE STRUKTUR):\n\n"
+    "---\n"
+    "### 🎬 Video-Tipps (YouTube)\n"
+    "Hier sind drei passende Lernfilme auf YouTube zu deinem Thema:\n"
+    "- 🔗 [1. Lernvideo ansehen](https://www.youtube.com/results?search_query=THEMA+einfach+erkl%C3%A4rt)\n"
+    "- 🔗 [2. Lernvideo ansehen](https://www.youtube.com/results?search_query=THEMA+erklärung+schule)\n"
+    "- 🔗 [3. Lernvideo ansehen](https://www.youtube.com/results?search_query=THEMA+beispiele+und+übungen)\n"
+    "*(Ersetze im Link das Wort THEMA jeweils durch den passenden mathematischen Begriff codiert für URLs, z.B. bruchrechnung)*\n\n"
+    "---\n"
+    "### 📚 Nachschlagen auf Ki-Pedia.ch\n"
+    "Die Seite Ki-Pedia.ch ist hervorragend zum Forschen und Nachschlagen für Schülerinnen und Schüler!\n"
+    "🔗 [Zu Ki-Pedia.ch wechseln](https://ki-pedia.ch)\n\n"
+    "👉 **Kopiere diesen Suchtext für Ki-Pedia.ch:**\n"
+    "*(Fahre mit der Maus über das graue Feld und klicke oben rechts auf das kleine Klemmbrett-Symbol zum Kopieren!)* 👇\n"
+    "```text\n[Passendes Thema]\n```\n\n"
+)
 p4 = "Erklär-Niveau: " + str(st.session_state.level) + ".\n"
 
 system_prompt = p1 + p2 + p3 + p4
@@ -123,9 +141,55 @@ col1, col2 = st.columns(2)
 with col1:
     if st.button("🔴 Zu schwer (Einfacher erklären)"):
         st.session_state.level = "einfach"
-        st.toast("Alles klar! Die nächsten Erklärungen werden einfacher.")
+        
+        # Automatisch direkt eine einfachere Erklärung zur letzten Nutzerfrage generieren, falls vorhanden
+        if st.session_state.messages:
+            # Letzte Nutzerfrage finden
+            last_user_msg = None
+            for m in reversed(st.session_state.messages):
+                if m["role"] == "user":
+                    last_user_msg = m["content"]
+                    break
+            
+            if last_user_msg and remaining_questions > 0:
+                st.session_state.question_count += 1
+                # Wir fügen einen Hinweis für den Kontext hinzu oder lassen den neuen System-Prompt (level="einfach") greifen
+                follow_up_prompt = f"Bitte erkläre mir das Folgende noch einmal viel einfacher und für Kinder verständlicher: {last_user_msg}"
+                st.session_state.messages.append({"role": "user", "content": follow_up_prompt})
+                
+                with st.spinner("Der Mathematik-Zauberer formuliert es einfacher..."):
+                    # Da sich das Level im Session State auf "einfach" geändert hat, wird der system_prompt beim nächsten Aufruf aktualisiert
+                    # Wir müssen den System Prompt kurz lokal für diesen Aufruf aktualisieren:
+                    temp_system_prompt = p1 + p2 + p3 + "Erklär-Niveau: einfach.\n"
+                    
+                    # Schneller Call mit einfachem Niveau
+                    url = "https://openrouter.ai/api/v1/chat/completions"
+                    headers = {
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": "https://streamlit.io",
+                        "X-Title": "Mathematik-Zauberer"
+                    }
+                    payload_messages = [{"role": "system", "content": temp_system_prompt}] + [
+                        {"role": m["role"], "content": m["content"]} for m in st.session_state.messages
+                    ]
+                    data = {"model": "openrouter/auto", "messages": payload_messages}
+                    req = urllib.request.Request(url, data=json.dumps(data).encode('utf-8'), headers=headers)
+                    try:
+                        with urllib.request.urlopen(req) as response:
+                            res_data = json.loads(response.read().decode('utf-8'))
+                            bot_reply = res_data["choices"][0]["message"]["content"]
+                    except Exception as e:
+                        bot_reply = f"⚠️ Fehler: {e}"
+                        
+                    st.session_state.messages.append({"role": "assistant", "content": bot_reply})
+                st.rerun()
+        else:
+            st.toast("Alles klar! Die nächsten Erklärungen werden einfacher.")
+            st.rerun()
 
 with col2:
     if st.button("🟢 Zu einfach (Mehr Details)"):
         st.session_state.level = "schwer"
         st.toast("Super! Ich erkläre es dir beim nächsten Mal genauer.")
+        st.rerun()
