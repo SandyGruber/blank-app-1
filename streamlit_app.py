@@ -1,6 +1,8 @@
 import streamlit as st
 import json
+import re
 import urllib.request
+import urllib.parse
 import urllib.error
 from datetime import date
 
@@ -49,27 +51,103 @@ if not api_key:
     st.stop()
 
 
+def verify_youtube_url(url: str) -> bool:
+    """Prüft per HTTP-Request, ob das YouTube-Video erreichbar und nicht gesperrt/gelöscht ist."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
+        }
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            if resp.status != 200:
+                return False
+            html = resp.read().decode("utf-8", errors="ignore")
+            unavailable_markers = [
+                "Video unavailable",
+                "Dieses Video ist nicht verfügbar",
+                "This video isn't available anymore",
+                "Video has been removed",
+            ]
+            return not any(marker in html for marker in unavailable_markers)
+    except Exception:
+        return False
+
+
+def find_verified_youtube_videos(query: str, limit: int = 3) -> list[tuple[str, str]]:
+    """Sucht auf YouTube nach Lernvideos und gibt nur geprüfte (Titel, URL)-Paare zurück."""
+    search_query = f"{query} Mathematik einfach erklärt"
+    encoded = urllib.parse.quote_plus(search_query)
+    search_url = f"https://www.youtube.com/results?search_query={encoded}"
+
+    req = urllib.request.Request(
+        search_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
+        }
+    )
+
+    candidates: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+
+        # Video-IDs und optionale Titel aus den Suchergebnissen extrahieren
+        for match in re.finditer(r'"videoId":"([a-zA-Z0-9_-]{11})"', html):
+            vid = match.group(1)
+            if vid in seen_ids:
+                continue
+            seen_ids.add(vid)
+
+            # Versuchen, einen naheliegenden Titel zu finden
+            window = html[match.end(): match.end() + 400]
+            title_match = re.search(r'"runs":\[\{"text":"([^"]{3,90})"', window)
+            if title_match:
+                raw_title = title_match.group(1)
+                try:
+                    title = json.loads(f'"{raw_title}"')
+                except Exception:
+                    title = raw_title
+            else:
+                title = f"Lernvideo: {query}"
+
+            candidates.append((title, f"https://www.youtube.com/watch?v={vid}"))
+            if len(candidates) >= limit * 3:
+                break
+    except Exception:
+        pass
+
+    verified: list[tuple[str, str]] = []
+    for title, url in candidates:
+        if verify_youtube_url(url):
+            verified.append((title, url))
+        if len(verified) >= limit:
+            break
+
+    return verified
+
+
 def build_system_prompt(level_name: str) -> str:
     p1 = "Du bist ein freundlicher, geduldiger und hilfsbereiter Mathematik-Zauberer für Schülerinnen und Schüler.\n\n"
     p2 = (
         "STRIKTE REGELN:\n"
         "1. Beantworte AUSSCHLIESSLICH Fragen zur Mathematik.\n"
         "2. ERZEUGE KEINE BILDER, BILD-LINKS ODER ASCII-ZEICHNUNGEN!\n"
-        "3. FORMATIERUNG FÜR FORMELN:\n"
+        "3. ERFINDE NIEMALS EIGENE YOUTUBE-LINKS ODER VIDEO-URLS!\n"
+        "4. FORMATIERUNG FÜR FORMELN:\n"
         "   - Nutze NIEMALS eckige Klammern wie \\[...\\] oder \\(...\\) für LaTeX!\n"
         "   - Nutze für Formeln im Text IMMER einfache Dollarzeichen: $a^2 + b^2 = c^2$\n"
         "   - Nutze für freistehende Formeln IMMER doppelte Dollarzeichen:\n"
         "     $$\\frac{\\overline{ZA}}{\\overline{ZA'}} = \\frac{\\overline{ZB}}{\\overline{ZB'}}$$\n\n"
     )
     p3 = (
-        "4. ABSCHLUSS JEDER ANTWORT (HALTE DICH EXAKT AN DIESE STRUKTUR):\n\n"
-        "---\n"
-        "### 🎬 Drei passende YouTube-Lernvideos\n"
-        "Hier findest du drei verschiedene Lernvideos zum Thema:\n"
-        "- 🎥 [Lernvideo 1: Kurzer Titel zum Thema](https://www.youtube.com/watch?v=VIDEO_ID_1)\n"
-        "- 🎥 [Lernvideo 2: Kurzer Titel zum Thema](https://www.youtube.com/watch?v=VIDEO_ID_2)\n"
-        "- 🎥 [Lernvideo 3: Kurzer Titel zum Thema](https://www.youtube.com/watch?v=VIDEO_ID_3)\n\n"
-        "💡 *Hinweis:* Beachte bitte, dass der Zugriff auf YouTube auf deinen Schul- oder Elterngeräten möglicherweise eingeschränkt sein kann.\n\n"
+        "5. ABSCHLUSS JEDER ANTWORT (HALTE DICH EXAKT AN DIESE STRUKTUR):\n\n"
+        "[[YOUTUBE_SUCHE: Kurzes deutsches Mathe-Thema]]\n\n"
         "---\n"
         "### 📚 Nachschlagen auf Ki-Pedia.ch\n"
         "Die Seite Ki-Pedia.ch ist hervorragend zum Forschen und Nachschlagen für Schülerinnen und Schüler!\n"
@@ -82,6 +160,37 @@ def build_system_prompt(level_name: str) -> str:
     )
     p4 = f"Erklär-Niveau: {level_name}.\n"
     return p1 + p2 + p3 + p4
+
+
+def attach_verified_youtube_section(reply_text: str, fallback_topic: str) -> str:
+    """Ersetzt den Platzhalter [[YOUTUBE_SUCHE: ...]] durch 3 geprüfte YouTube-Video-Links."""
+    match = re.search(r"\[\[YOUTUBE_SUCHE:\s*(.+?)\]\]", reply_text)
+    topic = match.group(1).strip() if match else fallback_topic
+
+    videos = find_verified_youtube_videos(topic, limit=3)
+
+    if videos:
+        lines = [
+            "---\n### 🎬 Drei geprüfte YouTube-Lernvideos",
+            "Hier sind drei existierende Lernvideos zum Thema:\n"
+        ]
+        for idx, (title, url) in enumerate(videos, start=1):
+            lines.append(f"- 🎥 [Video {idx}: {title}]({url})")
+        lines.append(
+            "\n💡 *Hinweis:* Beachte bitte, dass der Zugriff auf YouTube auf deinen Schul- oder Elterngeräten möglicherweise eingeschränkt sein kann.\n"
+        )
+        yt_block = "\n".join(lines)
+    else:
+        encoded = urllib.parse.quote_plus(f"{topic} Mathematik einfach erklärt")
+        yt_block = (
+            "---\n### 🎬 YouTube-Suche zum Thema\n"
+            f"🔗 [Passende Lernvideos auf YouTube suchen](https://www.youtube.com/results?search_query={encoded})\n\n"
+            "💡 *Hinweis:* Beachte bitte, dass der Zugriff auf YouTube auf deinen Schul- oder Elterngeräten möglicherweise eingeschränkt sein kann.\n"
+        )
+
+    if match:
+        return reply_text[:match.start()] + yt_block + reply_text[match.end():]
+    return f"{yt_block}\n{reply_text}"
 
 
 def ask_openrouter(messages_history, key, level_name):
@@ -116,12 +225,13 @@ def ask_openrouter(messages_history, key, level_name):
         return False, f"⚠️ Fehler bei der Anfrage: {e}"
 
 
-def run_explanation(prompt_text: str, level_name: str):
+def run_explanation(prompt_text: str, level_name: str, topic_label: str):
     st.session_state.messages.append({"role": "user", "content": prompt_text})
-    with st.spinner("Der Mathematik-Zauberer denkt nach..."):
+    with st.spinner("Der Mathematik-Zauberer denkt nach und prüft Lernvideos..."):
         ok, bot_reply = ask_openrouter(st.session_state.messages, api_key, level_name)
         if ok:
             st.session_state.question_count += 1
+            bot_reply = attach_verified_youtube_section(bot_reply, topic_label)
     st.session_state.messages.append({"role": "assistant", "content": bot_reply})
     st.rerun()
 
@@ -141,7 +251,7 @@ else:
 
 if user_input:
     st.session_state.last_topic = user_input
-    run_explanation(user_input, st.session_state.level)
+    run_explanation(user_input, st.session_state.level, user_input)
 
 # Feedback-Buttons mit automatischer Neu-Erklärung
 st.divider()
@@ -154,7 +264,8 @@ with col1:
         if st.session_state.last_topic and (MAX_DAILY_QUESTIONS - st.session_state.question_count) > 0:
             run_explanation(
                 f"Bitte erkläre das Thema '{st.session_state.last_topic}' noch einmal deutlich einfacher und anschaulicher mit einem einfachen Beispiel.",
-                "einfach"
+                "einfach",
+                st.session_state.last_topic
             )
         elif not st.session_state.last_topic:
             st.toast("Alles klar! Die nächste Erklärung wird einfacher.")
@@ -167,7 +278,8 @@ with col2:
         if st.session_state.last_topic and (MAX_DAILY_QUESTIONS - st.session_state.question_count) > 0:
             run_explanation(
                 f"Bitte erkläre das Thema '{st.session_state.last_topic}' ausführlicher und mit mehr Details, Herleitung oder anspruchsvolleren Beispielen.",
-                "schwer"
+                "schwer",
+                st.session_state.last_topic
             )
         elif not st.session_state.last_topic:
             st.toast("Super! Die nächste Erklärung wird detaillierter.")
